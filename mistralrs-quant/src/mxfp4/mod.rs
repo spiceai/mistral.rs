@@ -805,11 +805,21 @@ impl MXFP4Layer {
         let x_dims = x.dims();
         let indices_dims = indices.dims();
 
-        let (num_tokens, topk, k, x_has_topk) = if x_dims.len() == 2 {
-            (x_dims[0], indices_dims[1], x_dims[1], false)
-        } else {
-            (x_dims[0], x_dims[1], x_dims[2], true)
+        if indices_dims.len() != 2 {
+            candle_core::bail!(
+                "Expected indices to be rank 2 [num_tokens, topk], got {indices_dims:?}"
+            );
+        }
+        let (num_tokens, topk, k, x_has_topk) = match x_dims {
+            [tokens, k] => (*tokens, indices_dims[1], *k, false),
+            [tokens, topk, k] => (*tokens, *topk, *k, true),
+            _ => candle_core::bail!("Expected input to be rank 2 or 3, got {x_dims:?}"),
         };
+        if num_tokens != indices_dims[0] || topk != indices_dims[1] {
+            candle_core::bail!(
+                "Input/indices mismatch: input dims={x_dims:?}, indices dims={indices_dims:?}"
+            );
+        }
 
         let blocks_dims = self.blocks.dims();
         let n = blocks_dims[1];
@@ -1044,7 +1054,7 @@ mod tests {
             .collect::<Vec<_>>();
         let input = Tensor::from_vec(rows.clone(), (TOKENS, 1, TEST_HIDDEN_SIZE), device)?
             .to_dtype(dtype)?;
-        let chosen: Vec<u32> = vec![4, 0, 2, 1, 3, 3, 0, 4, 1, 2, 4, 0];
+        let chosen: Vec<u32> = vec![4, 0, 2, 1, 3, 2, 0, 4, 1, 2, 4, 0];
         let indices = Tensor::from_vec(chosen.clone(), (TOKENS, TOPK), device)?;
 
         let actual = layer
@@ -1093,6 +1103,23 @@ mod tests {
     #[test]
     fn gather_with_a_single_input_row_per_token_matches_a_dense_matmul_per_expert() -> Result<()> {
         assert_gather_matches_dense_per_expert(&Device::Cpu, DType::F32, (1e-3, 0.0))
+    }
+
+    #[test]
+    fn gather_refuses_an_input_whose_experts_do_not_match_the_indices() -> Result<()> {
+        let layer = stacked_test_layer()?;
+        let indices = Tensor::from_vec(vec![0u32, 1, 1, 0], (2, 2), &Device::Cpu)?;
+        for dims in [(2, 3, TEST_HIDDEN_SIZE), (3, 2, TEST_HIDDEN_SIZE)] {
+            let input = Tensor::ones(dims, DType::F32, &Device::Cpu)?;
+            let error = layer
+                .gather_forward(&input, &indices)
+                .expect_err("a mismatched input is refused");
+            assert!(
+                error.to_string().contains("Input/indices mismatch"),
+                "{dims:?}: {error}"
+            );
+        }
+        Ok(())
     }
 
     #[cfg(feature = "metal")]
