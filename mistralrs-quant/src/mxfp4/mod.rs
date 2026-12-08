@@ -154,6 +154,18 @@ impl QuantMethod for MXFP4Layer {
 
     #[allow(unused_variables)]
     fn gather_forward_raw(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
+        // One input row per token arrives as `[tokens, 1, k]`, shared by every chosen expert
+        // (the shape every `gather_forward` takes). The kernels below read a rank-3 input's
+        // middle dimension as `topk`, so give them the rank-2 form of the same rows.
+        let shared_rows;
+        let x = match (x.dims(), indices.dims()) {
+            ([tokens, 1, k], [_, topk]) if *topk > 1 => {
+                shared_rows = x.reshape((*tokens, *k))?;
+                &shared_rows
+            }
+            _ => x,
+        };
+
         #[cfg(feature = "cuda")]
         if matches!(x.device(), Device::Cuda(_)) && ffi::HAVE_MXFP4_GEMM_KERNELS {
             return ops::mxfp4_indexed_moe_gemm(
@@ -993,6 +1005,101 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// gpt-oss hands each token's row to every projection as `[tokens, 1, k]` and its chosen
+    /// experts as `[tokens, topk]`. The result must equal one dense matmul per chosen expert.
+    fn assert_gather_matches_dense_per_expert(
+        device: &Device,
+        dtype: DType,
+        (abs_tol, rel_tol): (f32, f32),
+    ) -> Result<()> {
+        const EXPERTS: usize = 5;
+        const OUTPUT: usize = 4;
+        const TOKENS: usize = 3;
+        const TOPK: usize = 4;
+        let blocks = Tensor::from_vec(
+            (0..EXPERTS * OUTPUT * TEST_HIDDEN_SIZE / 2)
+                .map(|i| (i * 37 % 251) as u8)
+                .collect::<Vec<_>>(),
+            (EXPERTS, OUTPUT, TEST_HIDDEN_SIZE / 2),
+            device,
+        )?;
+        let scales = Tensor::from_vec(
+            (0..EXPERTS * OUTPUT * TEST_HIDDEN_SIZE / MXFP4_BLOCK_SIZE)
+                .map(|i| 125 + (i % 5) as u8)
+                .collect::<Vec<_>>(),
+            (EXPERTS, OUTPUT, TEST_HIDDEN_SIZE / MXFP4_BLOCK_SIZE),
+            device,
+        )?;
+        let bias_values = (0..EXPERTS * OUTPUT)
+            .map(|i| i as f32 / 4.0)
+            .collect::<Vec<_>>();
+        let bias =
+            Tensor::from_vec(bias_values.clone(), (EXPERTS, OUTPUT), device)?.to_dtype(dtype)?;
+        let layer = MXFP4Layer::from_parts(blocks, scales, Some(bias));
+
+        let rows = (0..TOKENS * TEST_HIDDEN_SIZE)
+            .map(|i| ((i % 13) as f32 - 6.0) / 4.0)
+            .collect::<Vec<_>>();
+        let input = Tensor::from_vec(rows.clone(), (TOKENS, 1, TEST_HIDDEN_SIZE), device)?
+            .to_dtype(dtype)?;
+        let chosen: Vec<u32> = vec![4, 0, 2, 1, 3, 3, 0, 4, 1, 2, 4, 0];
+        let indices = Tensor::from_vec(chosen.clone(), (TOKENS, TOPK), device)?;
+
+        let actual = layer
+            .gather_forward(&input, &indices)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        assert_eq!(actual.dims(), &[TOKENS, TOPK, OUTPUT]);
+
+        // Oracle: dequantized weights, one dense matmul per (token, chosen expert).
+        let weights = layer
+            .dequantize_w()?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let input_rows = input.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        let mut expected = Vec::new();
+        for token in 0..TOKENS {
+            let row = input_rows
+                .narrow(0, token, 1)?
+                .reshape((TEST_HIDDEN_SIZE, 1))?;
+            for slot in 0..TOPK {
+                let expert = chosen[token * TOPK + slot] as usize;
+                let out = weights
+                    .get(expert)?
+                    .matmul(&row)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                expected.extend(
+                    out.iter()
+                        .enumerate()
+                        .map(|(o, v)| v + bias_values[expert * OUTPUT + o]),
+                );
+            }
+        }
+        let expected = Tensor::from_vec(expected, (TOKENS, TOPK, OUTPUT), &Device::Cpu)?;
+        let actual = actual.flatten_all()?.to_vec1::<f32>()?;
+        let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= abs_tol + rel_tol * expected.abs(),
+                "expected {expected}, got {actual}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gather_with_a_single_input_row_per_token_matches_a_dense_matmul_per_expert() -> Result<()> {
+        assert_gather_matches_dense_per_expert(&Device::Cpu, DType::F32, (1e-3, 0.0))
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_gather_with_a_single_input_row_per_token_matches_a_dense_matmul_per_expert(
+    ) -> Result<()> {
+        assert_gather_matches_dense_per_expert(&Device::new_metal(0)?, DType::BF16, (0.05, 0.01))
     }
 
     #[test]
