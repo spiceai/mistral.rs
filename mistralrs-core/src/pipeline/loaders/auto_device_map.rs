@@ -189,6 +189,24 @@ macro_rules! b_to_mb {
     };
 }
 
+/// The available memory of each device, with the CPU last as the fallback for
+/// layers that fit on no other device.
+fn available_memory(devices: &[Device]) -> Result<Vec<(usize, Device)>> {
+    let mut avail = Vec::new();
+    for dev in devices {
+        avail.push((MemoryUsage.query(dev)?.available(), dev.clone()));
+    }
+    // An integrated GPU shares the CPU's memory, so either of them already
+    // counts all of it.
+    let counts_cpu_memory = devices
+        .iter()
+        .any(|dev| dev.is_cpu() || crate::utils::normal::is_integrated_gpu(dev));
+    if !counts_cpu_memory {
+        avail.push((MemoryUsage.query(&Device::Cpu)?.available(), Device::Cpu));
+    }
+    Ok(avail)
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::cast_possible_truncation,
@@ -376,21 +394,7 @@ pub fn get_device_layers(
         .map(kv_bytes_for_layer)
         .sum::<usize>();
 
-    // prepare available memory per device, CPU fallback last (unless unified memory)
-    let has_unified_memory = devices.iter().any(crate::utils::normal::is_integrated_gpu);
-
-    let mut avail = Vec::new();
-    for dev in devices {
-        let a = MemoryUsage.query(dev)?.available();
-        avail.push((a, dev.clone()));
-    }
-    // On unified memory systems (iGPUs), GPU and CPU share the same physical RAM.
-    // Don't add CPU as a fallback device since it would double-count memory.
-    if !has_unified_memory {
-        let a = MemoryUsage.query(&Device::Cpu)?.available();
-        avail.push((a, Device::Cpu));
-    }
-
+    let mut avail = available_memory(devices)?;
     avail.reverse();
     layer_sizes_in_bytes.reverse();
 
@@ -543,6 +547,12 @@ mod tests {
         config::{LayerType, QsaConfig},
         Qwen4ExpPagedConfig,
     };
+
+    #[test]
+    fn a_model_on_the_cpu_counts_its_memory_once() {
+        let avail = available_memory(&[Device::Cpu]).expect("query the memory");
+        assert_eq!(avail.len(), 1);
+    }
 
     #[test]
     fn paged_reservations_include_aux_buffers_and_cache_dtype() {
